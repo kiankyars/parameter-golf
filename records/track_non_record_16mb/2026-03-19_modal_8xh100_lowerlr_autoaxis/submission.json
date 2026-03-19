@@ -1,0 +1,17 @@
+{
+  "author": "Kian Kyars",
+  "github_id": "kiankyars",
+  "name": "Modal 8xH100 LowerLR AutoAxis",
+  "blurb": "Non-record submission: Modal 8xH100 LowerLR AutoAxis on Modal 8xH100 using the current root train_gpt.py snapshot and the published sp1024 export; wallclock cap was 600.0s and the final int8+zlib roundtrip scored 1.2248 under the 16,000,000-byte cap.",
+  "date": "2026-03-19T01:21:13Z",
+  "val_loss": 2.06804309,
+  "val_bpb": 1.2248116,
+  "bytes_total": 15910719,
+  "bytes_code": 51217,
+  "track": "non-record-unlimited-compute-16mb",
+  "pre_quant_val_loss": 2.0599,
+  "pre_quant_val_bpb": 1.22,
+  "step_stop": 13040,
+  "wallclock_seconds": 599.859,
+  "bytes_model_int8_zlib": 15859502
+}
