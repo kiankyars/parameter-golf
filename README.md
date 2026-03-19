@@ -123,6 +123,28 @@ By default, `train_gpt.py` keeps its ~10 minute wallclock cap. If you want a lon
 
 By default, this command prints `train_loss` step logs during training and prints `val_loss`, `val_bpb`, and compressed model size in the final `final_int8_zlib_roundtrip` lines at the end. If you want periodic validation logs during the run, set `VAL_LOSS_EVERY`, for example `VAL_LOSS_EVERY=200`. For the baseline config, the final `val_bpb` should land around ~1.2 with a compressed model size under 16MB.
 
+### Running on Modal (8xH100)
+
+If you want a reusable Modal workflow for staging data, launching an `8xH100` job, fetching artifacts, and packaging a submission folder, use `modal_pg.py`.
+
+Typical flow:
+
+```bash
+modal run modal_pg.py::stage_data
+modal run modal_pg.py::smoke
+modal run modal_pg.py::benchmark_non_record
+modal run modal_pg.py::fetch_run --run-id YOUR_RUN_ID
+modal run modal_pg.py::package_submission --run-id YOUR_RUN_ID
+```
+
+For a leaderboard-style attempt, use:
+
+```bash
+modal run modal_pg.py::benchmark_record
+```
+
+The launcher uses a single Modal host with `8xH100` and runs `torchrun --standalone --nproc_per_node=8`, matching the current repository baseline shape. It stores staged FineWeb data in a persistent Modal Volume and writes per-run artifacts under `.modal_runs/` locally after `fetch_run`.
+
 For dataset export, tokenizer export, and docs-cache rebuild instructions, see [data/README.md](data/README.md).
 
 

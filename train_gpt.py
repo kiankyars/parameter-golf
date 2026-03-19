@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import copy
 import glob
-import io
 import math
 import os
+import pickle
 import random
 import subprocess
 import sys
@@ -66,6 +66,7 @@ class Hyperparameters:
     model_dim = int(os.environ.get("MODEL_DIM", 512))
     num_heads = int(os.environ.get("NUM_HEADS", 8))
     mlp_mult = int(os.environ.get("MLP_MULT", 2))
+    mlp_hidden = int(os.environ.get("MLP_HIDDEN", 0))
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
@@ -301,14 +302,57 @@ INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
     ).split(",")
     if pattern
 )
+INT8_KEEP_FLOAT_LARGE_NAME_PATTERNS = tuple(
+    pattern.strip()
+    for pattern in os.environ.get("INT8_KEEP_FLOAT_LARGE_NAME_PATTERNS", "tok_emb.weight").split(",")
+    if pattern.strip()
+)
 INT8_KEEP_FLOAT_MAX_NUMEL = 65_536
 INT8_KEEP_FLOAT_STORE_DTYPE = torch.float16
 INT8_PER_ROW_SCALE_DTYPE = torch.float16
 INT8_CLIP_PERCENTILE = 99.99984
 INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
+INT8_AXIS_MODE = os.environ.get("INT8_AXIS_MODE", "auto").strip().lower()
 
 def tensor_nbytes(t: Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
+
+def tensor_to_serializable_array(t: Tensor) -> np.ndarray:
+    cpu = t.detach().to("cpu").contiguous()
+    if cpu.dtype not in {
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.float32,
+        torch.float64,
+    }:
+        raise TypeError(f"Unsupported dtype for compact serialization: {cpu.dtype}")
+    return np.ascontiguousarray(cpu.numpy())
+
+def compact_quant_pickle_bytes(obj: dict[str, object]) -> bytes:
+    payload: dict[str, object] = {
+        "__quant_format__": obj["__quant_format__"],
+        "quantized": {name: tensor_to_serializable_array(t) for name, t in obj["quantized"].items()},
+        "scales": {name: tensor_to_serializable_array(t) for name, t in obj["scales"].items()},
+        "dtypes": obj["dtypes"],
+        "passthrough": {name: tensor_to_serializable_array(t) for name, t in obj["passthrough"].items()},
+    }
+    if "qmeta" in obj:
+        payload["qmeta"] = obj["qmeta"]
+    if "passthrough_orig_dtypes" in obj:
+        payload["passthrough_orig_dtypes"] = obj["passthrough_orig_dtypes"]
+    return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+
+def serialized_value_to_cpu_tensor(value: object) -> Tensor:
+    if isinstance(value, Tensor):
+        return value.detach().to("cpu").contiguous()
+    if isinstance(value, np.ndarray):
+        return torch.from_numpy(np.ascontiguousarray(value))
+    raise TypeError(f"Unsupported serialized tensor value: {type(value)!r}")
 
 def keep_float_tensor(name: str, t: Tensor, passthrough_orig_dtypes: dict[str, str]) -> Tensor:
     if any(pattern in name for pattern in INT8_KEEP_FLOAT_FP32_NAME_PATTERNS):
@@ -318,19 +362,33 @@ def keep_float_tensor(name: str, t: Tensor, passthrough_orig_dtypes: dict[str, s
         return t.to(dtype=INT8_KEEP_FLOAT_STORE_DTYPE).contiguous()
     return t
 
-def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
+def dequantize_int8_tensor(q: Tensor, s: Tensor, dtype: torch.dtype, axis: int | None = None) -> Tensor:
+    if s.ndim == 0:
+        return (q.float() * float(s.item())).to(dtype=dtype).contiguous()
+    if axis is None:
+        axis = 0
+    if axis == 0:
+        return (q.float() * s.to(dtype=torch.float32).view(q.shape[0], *([1] * (q.ndim - 1)))).to(dtype=dtype).contiguous()
+    if axis == q.ndim - 1:
+        return (q.float() * s.to(dtype=torch.float32).view(*([1] * (q.ndim - 1)), q.shape[-1])).to(dtype=dtype).contiguous()
+    raise ValueError(f"unsupported quant axis {axis} for tensor with ndim={q.ndim}")
+
+def quantize_float_tensor_axis(t: Tensor, axis: int = 0) -> tuple[Tensor, Tensor]:
     t32 = t.float()
     if t32.ndim == 2:
-        # Matrices get one scale per row, which usually tracks output-channel
-        # ranges much better than a single tensor-wide scale.
+        if axis not in (0, 1):
+            raise ValueError(f"axis must be 0 or 1 for 2D tensors, got {axis}")
+        view = t32 if axis == 0 else t32.transpose(0, 1).contiguous()
         clip_abs = (
-            torch.quantile(t32.abs(), INT8_CLIP_Q, dim=1)
-            if t32.numel()
-            else torch.empty((t32.shape[0],), dtype=torch.float32)
+            torch.quantile(view.abs(), INT8_CLIP_Q, dim=1)
+            if view.numel()
+            else torch.empty((view.shape[0],), dtype=torch.float32)
         )
-        clipped = torch.maximum(torch.minimum(t32, clip_abs[:, None]), -clip_abs[:, None])
+        clipped = torch.maximum(torch.minimum(view, clip_abs[:, None]), -clip_abs[:, None])
         scale = (clip_abs / 127.0).clamp_min(1.0 / 127.0)
         q = torch.clamp(torch.round(clipped / scale[:, None]), -127, 127).to(torch.int8).contiguous()
+        if axis == 1:
+            q = q.transpose(0, 1).contiguous()
         return q, scale.to(dtype=INT8_PER_ROW_SCALE_DTYPE).contiguous()
 
     # Vectors / scalars use a simpler per-tensor scale.
@@ -339,9 +397,32 @@ def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
     q = torch.clamp(torch.round(torch.clamp(t32, -clip_abs, clip_abs) / scale), -127, 127).to(torch.int8).contiguous()
     return q, scale
 
+def relative_quant_error(t: Tensor, q: Tensor, s: Tensor, axis: int | None = None) -> float:
+    target = t.float()
+    recon = dequantize_int8_tensor(q, s, dtype=torch.float32, axis=axis).float()
+    denom = target.square().mean().clamp_min(1e-12)
+    return float(((target - recon).square().mean() / denom).item())
+
+def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor, dict[str, object] | None]:
+    if t.ndim == 2 and INT8_AXIS_MODE in {"auto", "row", "col"}:
+        if INT8_AXIS_MODE == "col":
+            q, s = quantize_float_tensor_axis(t, axis=1)
+            return q, s, {"scheme": "per_channel", "axis": 1}
+        q_row, s_row = quantize_float_tensor_axis(t, axis=0)
+        if INT8_AXIS_MODE == "row":
+            return q_row, s_row, {"scheme": "per_channel", "axis": 0}
+        q_col, s_col = quantize_float_tensor_axis(t, axis=1)
+        row_error = relative_quant_error(t, q_row, s_row, axis=0)
+        col_error = relative_quant_error(t, q_col, s_col, axis=1)
+        if col_error < row_error:
+            return q_col, s_col, {"scheme": "per_channel", "axis": 1, "relative_error": col_error}
+        return q_row, s_row, {"scheme": "per_channel", "axis": 0, "relative_error": row_error}
+    q, s = quantize_float_tensor_axis(t, axis=0)
+    return q, s, None
+
 def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
     # Single supported clean-script export format:
-    # - per-row int8 for 2D float tensors
+    # - per-channel int8 for 2D float tensors, with row/column auto-selection
     # - per-tensor int8 for other float tensors
     # - exact passthrough for non-floats
     # - passthrough for small float tensors, stored as fp16 to save bytes
@@ -368,25 +449,26 @@ def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
             stats["int8_payload_bytes"] += tensor_nbytes(t)
             continue
 
-        # Small float tensors are cheap enough to keep directly. We still downcast
-        # fp32/bf16 passthrough tensors to fp16 so metadata does not dominate size.
-        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL:
+        # Small float tensors are cheap enough to keep directly. We also allow a
+        # tiny list of large, high-leverage tensors such as the tied embedding to
+        # stay in fp16 when the size budget permits.
+        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL or any(pattern in name for pattern in INT8_KEEP_FLOAT_LARGE_NAME_PATTERNS):
             kept = keep_float_tensor(name, t, passthrough_orig_dtypes)
             passthrough[name] = kept
             stats["int8_payload_bytes"] += tensor_nbytes(kept)
             continue
 
         stats["num_float_tensors"] += 1
-        q, s = quantize_float_tensor(t)
-        if s.ndim > 0:
-            qmeta[name] = {"scheme": "per_row", "axis": 0}
+        q, s, meta = quantize_float_tensor(t)
+        if meta is not None:
+            qmeta[name] = meta
         quantized[name] = q
         scales[name] = s
         dtypes[name] = str(t.dtype).removeprefix("torch.")
         stats["int8_payload_bytes"] += tensor_nbytes(q) + tensor_nbytes(s)
 
     obj: dict[str, object] = {
-        "__quant_format__": "int8_clean_per_row_v1",
+        "__quant_format__": "int8_clean_per_channel_v2",
         "quantized": quantized,
         "scales": scales,
         "dtypes": dtypes,
@@ -402,19 +484,15 @@ def dequantize_state_dict_int8(obj: dict[str, object]) -> dict[str, Tensor]:
     out: dict[str, Tensor] = {}
     qmeta = obj.get("qmeta", {})
     passthrough_orig_dtypes = obj.get("passthrough_orig_dtypes", {})
-    for name, q in obj["quantized"].items():
+    for name, q_value in obj["quantized"].items():
+        q = serialized_value_to_cpu_tensor(q_value)
         dtype = getattr(torch, obj["dtypes"][name])
-        s = obj["scales"][name]
-        if qmeta.get(name, {}).get("scheme") == "per_row" or s.ndim > 0:
-            s = s.to(dtype=torch.float32)
-            # Broadcast the saved row scale back across trailing dimensions.
-            out[name] = (q.float() * s.view(q.shape[0], *([1] * (q.ndim - 1)))).to(dtype=dtype).contiguous()
-        else:
-            scale = float(s.item())
-            out[name] = (q.float() * scale).to(dtype=dtype).contiguous()
-    for name, t in obj["passthrough"].items():
+        s = serialized_value_to_cpu_tensor(obj["scales"][name])
+        axis = int(qmeta.get(name, {}).get("axis", 0)) if s.ndim > 0 else None
+        out[name] = dequantize_int8_tensor(q, s, dtype=dtype, axis=axis)
+    for name, t_value in obj["passthrough"].items():
         # Restore small tensors, undoing the temporary fp16 storage cast if needed.
-        out_t = t.detach().to("cpu").contiguous()
+        out_t = serialized_value_to_cpu_tensor(t_value)
         orig_dtype = passthrough_orig_dtypes.get(name)
         if isinstance(orig_dtype, str):
             out_t = out_t.to(dtype=getattr(torch, orig_dtype)).contiguous()
@@ -514,10 +592,16 @@ class CastedLinear(nn.Linear):
 
 
 def restore_low_dim_params_to_fp32(module: nn.Module) -> None:
-    # Keep small/control parameters in fp32 even when the model body runs in bf16.
+    # Keep small/control parameters and the tied embedding in fp32 even when the
+    # model body runs in bf16, then cast on use.
     with torch.no_grad():
         for name, param in module.named_parameters():
-            if (param.ndim < 2 or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)) and param.dtype != torch.float32:
+            keep_fp32 = (
+                name == "tok_emb.weight"
+                or param.ndim < 2
+                or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            )
+            if keep_fp32 and param.dtype != torch.float32:
                 param.data = param.data.float()
 
 
@@ -572,9 +656,10 @@ class CausalSelfAttention(nn.Module):
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE")
         kv_dim = self.num_kv_heads * self.head_dim
-        self.c_q = CastedLinear(dim, dim, bias=False)
-        self.c_k = CastedLinear(dim, kv_dim, bias=False)
-        self.c_v = CastedLinear(dim, kv_dim, bias=False)
+        self.kv_dim = kv_dim
+        # One fused QKV matmul reduces kernel launch overhead on the fixed-shape
+        # training path while preserving the same parameter count and math.
+        self.c_qkv = CastedLinear(dim, dim + 2 * kv_dim, bias=False)
         self.proj = CastedLinear(dim, dim, bias=False)
         self.proj._zero_init = True
         self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
@@ -582,9 +667,11 @@ class CausalSelfAttention(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         bsz, seqlen, dim = x.shape
-        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        qkv = self.c_qkv(x)
+        q, k, v = qkv.split((dim, self.kv_dim, self.kv_dim), dim=-1)
+        q = q.reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q = F.rms_norm(q, (q.size(-1),))
         k = F.rms_norm(k, (k.size(-1),))
         cos, sin = self.rotary(seqlen, x.device, q.dtype)
@@ -605,9 +692,9 @@ class CausalSelfAttention(nn.Module):
 
 class MLP(nn.Module):
     # relu^2 MLP from the original modded-nanogpt setup
-    def __init__(self, dim: int, mlp_mult: int):
+    def __init__(self, dim: int, mlp_mult: int, mlp_hidden: int = 0):
         super().__init__()
-        hidden = mlp_mult * dim
+        hidden = mlp_hidden if mlp_hidden > 0 else mlp_mult * dim
         self.fc = CastedLinear(dim, hidden, bias=False)
         self.proj = CastedLinear(hidden, dim, bias=False)
         self.proj._zero_init = True
@@ -626,12 +713,13 @@ class Block(nn.Module):
         mlp_mult: int,
         rope_base: float,
         qk_gain_init: float,
+        mlp_hidden: int = 0,
     ):
         super().__init__()
         self.attn_norm = RMSNorm()
         self.mlp_norm = RMSNorm()
         self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
+        self.mlp = MLP(dim, mlp_mult, mlp_hidden=mlp_hidden)
         self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
@@ -659,6 +747,7 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        mlp_hidden: int = 0,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -680,6 +769,7 @@ class GPT(nn.Module):
                     mlp_mult,
                     rope_base,
                     qk_gain_init,
+                    mlp_hidden=mlp_hidden,
                 )
                 for i in range(num_layers)
             ]
@@ -698,7 +788,7 @@ class GPT(nn.Module):
                 nn.init.zeros_(module.weight)
 
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
-        x = self.tok_emb(input_ids)
+        x = F.embedding(input_ids, self.tok_emb.weight).to(dtype=torch.bfloat16)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
@@ -715,7 +805,7 @@ class GPT(nn.Module):
         x = self.final_norm(x).reshape(-1, x.size(-1))
         targets = target_ids.reshape(-1)
         if self.tie_embeddings:
-            logits_proj = F.linear(x, self.tok_emb.weight)
+            logits_proj = F.linear(x, self.tok_emb.weight.to(dtype=x.dtype))
         else:
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
@@ -835,6 +925,7 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        mlp_hidden=args.mlp_hidden,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -1074,9 +1165,7 @@ def main() -> None:
         log0(f"Total submission size: {model_bytes + code_bytes} bytes")
 
     quant_obj, quant_stats = quantize_state_dict_int8(base_model.state_dict())
-    quant_buf = io.BytesIO()
-    torch.save(quant_obj, quant_buf)
-    quant_raw = quant_buf.getvalue()
+    quant_raw = compact_quant_pickle_bytes(quant_obj)
     quant_blob = zlib.compress(quant_raw, level=9)
     quant_raw_bytes = len(quant_raw)
     if master_process:
@@ -1087,7 +1176,7 @@ def main() -> None:
         ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
         log0(
             f"Serialized model int8+zlib: {quant_file_bytes} bytes "
-            f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
+            f"(payload:{quant_stats['int8_payload_bytes']} raw_pickle:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
         log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
 
@@ -1095,7 +1184,7 @@ def main() -> None:
         dist.barrier()
     with open("final_model.int8.ptz", "rb") as f:
         quant_blob_disk = f.read()
-    quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
+    quant_state = pickle.loads(zlib.decompress(quant_blob_disk))
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
