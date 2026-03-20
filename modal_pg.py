@@ -33,6 +33,7 @@ DEFAULT_RECORD_NAME = "Modal 8xH100 Record Attempt"
 DEFAULT_NON_RECORD_NAME = "Modal 8xH100 Shakeout"
 DEFAULT_AUTHOR = "Kian Kyars"
 DEFAULT_GITHUB_ID = "kiankyars"
+DEFAULT_TRAINER_PATH = "train_gpt.py"
 
 DATA_VOLUME = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True)
 RESULTS_VOLUME = modal.Volume.from_name(RESULTS_VOLUME_NAME, create_if_missing=True)
@@ -41,6 +42,7 @@ APP = modal.App(APP_NAME)
 IMAGE = (
     modal.Image.debian_slim(python_version=PYTHON_VERSION)
     .pip_install_from_requirements("requirements.txt")
+    .pip_install("zstandard")
     .env({"PYTHONUNBUFFERED": "1"})
     .add_local_dir(
         ".",
@@ -227,12 +229,15 @@ def _parse_train_log(log_text: str) -> dict[str, Any]:
             log_text,
         )
     )
-    final_exact = re.search(
-        r"final_int8_zlib_roundtrip_exact val_loss:(\d+\.\d+)\s+val_bpb:(\d+\.\d+)",
-        log_text,
+    final_exact_matches = list(
+        re.finditer(r"(final_[^\s]+_exact)\s+val_loss:(\d+\.\d+)\s+val_bpb:(\d+\.\d+)", log_text)
     )
-    total_submission = re.search(r"Total submission size int8\+zlib:\s+(\d+)\s+bytes", log_text)
-    bytes_model = re.search(r"Serialized model int8\+zlib:\s+(\d+)\s+bytes", log_text)
+    total_submission_matches = list(
+        re.finditer(r"Total submission size ([^:]+):\s+(\d+)\s+bytes", log_text)
+    )
+    bytes_model_matches = list(
+        re.finditer(r"Serialized model ([^:]+):\s+(\d+)\s+bytes", log_text)
+    )
     bytes_code = re.search(r"Code size:\s+(\d+)\s+bytes", log_text)
     bytes_raw = re.search(r"Serialized model:\s+(\d+)\s+bytes", log_text)
     step_stop = re.search(r"stopping_early: wallclock_cap train_time:(\d+)ms step:(\d+)/(\d+)", log_text)
@@ -246,13 +251,22 @@ def _parse_train_log(log_text: str) -> dict[str, Any]:
         parsed["step_stop"] = int(last_val.group(1))
         parsed["iterations"] = int(last_val.group(2))
         parsed["wallclock_seconds"] = int(last_val.group(5)) / 1000.0
-    if final_exact:
-        parsed["val_loss"] = float(final_exact.group(1))
-        parsed["val_bpb"] = float(final_exact.group(2))
-    if total_submission:
-        parsed["bytes_total"] = int(total_submission.group(1))
-    if bytes_model:
-        parsed["bytes_model_int8_zlib"] = int(bytes_model.group(1))
+    if final_exact_matches:
+        chosen = next(
+            (m for m in reversed(final_exact_matches) if "sliding_window" in m.group(1)),
+            final_exact_matches[-1],
+        )
+        parsed["final_metric_name"] = chosen.group(1)
+        parsed["val_loss"] = float(chosen.group(2))
+        parsed["val_bpb"] = float(chosen.group(3))
+    if total_submission_matches:
+        last_total = total_submission_matches[-1]
+        parsed["submission_format"] = last_total.group(1)
+        parsed["bytes_total"] = int(last_total.group(2))
+    if bytes_model_matches:
+        last_model = bytes_model_matches[-1]
+        parsed["model_format"] = last_model.group(1)
+        parsed["bytes_model_artifact"] = int(last_model.group(2))
     if bytes_code:
         parsed["bytes_code"] = int(bytes_code.group(1))
     if bytes_raw:
@@ -301,19 +315,20 @@ def _blurb_from_manifest(manifest: dict[str, Any]) -> str:
     variant = manifest["variant"]
     submission_name = manifest["submission_name"]
     track = manifest["track"]
+    trainer_source = manifest["trainer_source"]
     val_bpb = manifest.get("metrics", {}).get("val_bpb")
     wallclock = manifest["trainer_env"].get("MAX_WALLCLOCK_SECONDS")
     if track == RECORD_TRACK:
         return (
-            f"{submission_name} on Modal 8xH100 using the current root train_gpt.py snapshot "
-            f"and the published {variant} export; score is the final int8+zlib roundtrip metric "
+            f"{submission_name} on Modal 8xH100 using `{trainer_source}` "
+            f"and the published {variant} export; score is the final logged exact metric "
             f"under the 16,000,000-byte cap."
         )
     score = f"{val_bpb:.4f}" if isinstance(val_bpb, (int, float)) else "unknown"
     return (
-        f"Non-record submission: {submission_name} on Modal 8xH100 using the current root "
-        f"train_gpt.py snapshot and the published {variant} export; wallclock cap was {wallclock}s "
-        f"and the final int8+zlib roundtrip scored {score} under the 16,000,000-byte cap."
+        f"Non-record submission: {submission_name} on Modal 8xH100 using `{trainer_source}` "
+        f"and the published {variant} export; wallclock cap was {wallclock}s "
+        f"and the final exact metric scored {score} under the 16,000,000-byte cap."
     )
 
 
@@ -340,8 +355,8 @@ def _build_submission_json(manifest: dict[str, Any]) -> dict[str, Any]:
             payload["step_stop"] = metrics["step_stop"]
         if "wallclock_seconds" in metrics:
             payload["wallclock_seconds"] = metrics["wallclock_seconds"]
-        if "bytes_model_int8_zlib" in metrics:
-            payload["bytes_model_int8_zlib"] = metrics["bytes_model_int8_zlib"]
+        if "bytes_model_artifact" in metrics:
+            payload["bytes_model_artifact"] = metrics["bytes_model_artifact"]
     return payload
 
 
@@ -356,6 +371,10 @@ def _build_submission_readme(manifest: dict[str, Any]) -> str:
     env_map = manifest["trainer_env"]
     command = manifest["trainer_command"]
     train_shards = manifest["data_state"]["train_shards_local"]
+    trainer_source = manifest["trainer_source"]
+    final_metric_name = metrics.get("final_metric_name", "final_metric_exact")
+    model_format = metrics.get("model_format", "serialized model artifact")
+    submission_format = metrics.get("submission_format", "submission artifact")
     base = []
     if manifest["track"] == RECORD_TRACK:
         base.append(f"This record captures `{manifest['submission_name']}`.")
@@ -363,7 +382,7 @@ def _build_submission_readme(manifest: dict[str, Any]) -> str:
         base.append(f"This record captures a Modal-managed non-record submission for `{manifest['submission_name']}`.")
     base.append("")
     base.append("Trainer changes in this snapshot:")
-    base.append("- current repository `train_gpt.py` snapshot copied into the record folder")
+    base.append(f"- exact trainer snapshot copied from `{trainer_source}`")
     base.append("- published FineWeb export downloaded into a persistent Modal Volume and mounted into the training job")
     base.append(f"- hardware: `8xH100` on Modal using single-node `torchrun --standalone --nproc_per_node=8`")
     base.append(f"- wallclock cap: `{env_map['MAX_WALLCLOCK_SECONDS']}` seconds")
@@ -396,7 +415,7 @@ def _build_submission_readme(manifest: dict[str, Any]) -> str:
             f"`val_bpb:{metrics['pre_quant_val_bpb']:.4f}`"
         )
     base.append(f"- Post-quant roundtrip eval: `val_loss:{metrics['val_loss']:.4f}`, `val_bpb:{metrics['val_bpb']:.4f}`")
-    base.append(f"- Exact printed metric: `final_int8_zlib_roundtrip_exact val_bpb:{metrics['val_bpb']:.8f}`")
+    base.append(f"- Exact printed metric: `{final_metric_name} val_bpb:{metrics['val_bpb']:.8f}`")
     if "wallclock_seconds" in metrics:
         base.append(f"- Train time: `{metrics['wallclock_seconds']:.3f}s`")
     if "peak_memory_allocated_mib" in metrics and "peak_memory_reserved_mib" in metrics:
@@ -404,10 +423,10 @@ def _build_submission_readme(manifest: dict[str, Any]) -> str:
             f"- Peak memory: `{metrics['peak_memory_allocated_mib']} MiB allocated`, "
             f"`{metrics['peak_memory_reserved_mib']} MiB reserved`"
         )
-    if "bytes_model_int8_zlib" in metrics:
-        base.append(f"- Serialized model int8+zlib: `{metrics['bytes_model_int8_zlib']}` bytes")
+    if "bytes_model_artifact" in metrics:
+        base.append(f"- Serialized model `{model_format}`: `{metrics['bytes_model_artifact']}` bytes")
     base.append(f"- Code size: `{metrics['bytes_code']}` bytes")
-    base.append(f"- Total submission size int8+zlib: `{metrics['bytes_total']}` bytes")
+    base.append(f"- Total submission size `{submission_format}`: `{metrics['bytes_total']}` bytes")
     base.append("")
     base.append("Included files:")
     base.append("- `train_gpt.py` (exact code snapshot used for the run)")
@@ -513,10 +532,11 @@ def _build_run_manifest(
     github_id: str,
     gpu_count: int,
     train_shards_requested: int,
+    trainer_relpath: str,
     trainer_env: dict[str, str],
     trainer_command: list[str],
 ) -> dict[str, Any]:
-    trainer_path = Path("train_gpt.py").resolve()
+    trainer_path = Path(trainer_relpath).resolve()
     return {
         "run_id": run_id,
         "submission_name": submission_name,
@@ -527,7 +547,8 @@ def _build_run_manifest(
         "start_time_utc": _iso_utc(),
         "git_commit": _git_commit(),
         "git_dirty": _git_dirty(),
-        "trainer_source": "current-root-train_gpt.py",
+        "trainer_relpath": trainer_relpath,
+        "trainer_source": trainer_relpath,
         "trainer_sha256": _sha256_file(trainer_path),
         "trainer_command": trainer_command,
         "trainer_env": trainer_env,
@@ -542,6 +563,7 @@ def _clean_previous_outputs(run_id: str) -> None:
     for path in [
         REPO_DIR / "final_model.pt",
         REPO_DIR / "final_model.int8.ptz",
+        REPO_DIR / "final_model.int6.ptz",
         REPO_DIR / "logs" / f"{run_id}.txt",
     ]:
         if path.exists():
@@ -570,8 +592,11 @@ def _run_training_job(request: dict[str, Any], *, expected_gpu_count: int) -> di
 
     manifest_path = run_root / "run_manifest.json"
     _json_dump(manifest_path, manifest)
-    _copy_if_exists(REPO_DIR / "train_gpt.py", run_root / "train_gpt.py")
-    manifest["artifacts"]["train_gpt.py"] = str(run_root / "train_gpt.py")
+    trainer_relpath = request["trainer_relpath"]
+    trainer_src = REPO_DIR / trainer_relpath
+    trainer_dst = run_root / "train_gpt.py"
+    _copy_if_exists(trainer_src, trainer_dst)
+    manifest["artifacts"]["train_gpt.py"] = str(trainer_dst)
     _json_dump(manifest_path, manifest)
 
     gpu_lines, gpu_output = _gpu_inventory()
@@ -605,6 +630,8 @@ def _run_training_job(request: dict[str, Any], *, expected_gpu_count: int) -> di
 
         if _copy_if_exists(REPO_DIR / "final_model.int8.ptz", run_root / "final_model.int8.ptz"):
             manifest["artifacts"]["final_model.int8.ptz"] = str(run_root / "final_model.int8.ptz")
+        if _copy_if_exists(REPO_DIR / "final_model.int6.ptz", run_root / "final_model.int6.ptz"):
+            manifest["artifacts"]["final_model.int6.ptz"] = str(run_root / "final_model.int6.ptz")
         if _copy_if_exists(REPO_DIR / "final_model.pt", run_root / "final_model.pt"):
             manifest["artifacts"]["final_model.pt"] = str(run_root / "final_model.pt")
         if trainer_log_dst.exists():
@@ -715,12 +742,12 @@ def _build_trainer_env(
     return env
 
 
-def _build_trainer_command(nproc_per_node: int) -> list[str]:
+def _build_trainer_command(nproc_per_node: int, trainer_relpath: str) -> list[str]:
     return [
         "torchrun",
         "--standalone",
         f"--nproc_per_node={nproc_per_node}",
-        "train_gpt.py",
+        trainer_relpath,
     ]
 
 
@@ -746,6 +773,7 @@ def smoke(
     train_shards: int = 1,
     author: str = "",
     github_id: str = "",
+    trainer_path: str = DEFAULT_TRAINER_PATH,
     extra_env: str = "",
     ensure_data: bool = True,
 ) -> None:
@@ -773,8 +801,9 @@ def smoke(
         github_id=github_id or _default_github_id(),
         gpu_count=1,
         train_shards_requested=train_shards,
+        trainer_relpath=trainer_path,
         trainer_env=trainer_env,
-        trainer_command=_build_trainer_command(1),
+        trainer_command=_build_trainer_command(1, trainer_path),
     )
     result = _smoke_remote.remote(request)
     _print_json(result)
@@ -789,6 +818,7 @@ def _benchmark_entrypoint(
     train_shards: int,
     author: str,
     github_id: str,
+    trainer_path: str,
     extra_env: str,
     ensure_data: bool,
     iterations: int,
@@ -823,8 +853,9 @@ def _benchmark_entrypoint(
         github_id=github_id or _default_github_id(),
         gpu_count=8,
         train_shards_requested=train_shards,
+        trainer_relpath=trainer_path,
         trainer_env=trainer_env,
-        trainer_command=_build_trainer_command(8),
+        trainer_command=_build_trainer_command(8, trainer_path),
     )
     result = _benchmark_remote.remote(request)
     _print_json(result)
@@ -838,6 +869,7 @@ def benchmark_non_record(
     train_shards: int = DEFAULT_TRAIN_SHARDS,
     author: str = "",
     github_id: str = "",
+    trainer_path: str = DEFAULT_TRAINER_PATH,
     extra_env: str = "",
     ensure_data: bool = True,
     iterations: int = 20000,
@@ -856,6 +888,7 @@ def benchmark_non_record(
         train_shards=train_shards,
         author=author,
         github_id=github_id,
+        trainer_path=trainer_path,
         extra_env=extra_env,
         ensure_data=ensure_data,
         iterations=iterations,
@@ -876,6 +909,7 @@ def benchmark_record(
     train_shards: int = DEFAULT_TRAIN_SHARDS,
     author: str = "",
     github_id: str = "",
+    trainer_path: str = DEFAULT_TRAINER_PATH,
     extra_env: str = "",
     ensure_data: bool = True,
     iterations: int = 20000,
@@ -894,6 +928,7 @@ def benchmark_record(
         train_shards=train_shards,
         author=author,
         github_id=github_id,
+        trainer_path=trainer_path,
         extra_env=extra_env,
         ensure_data=ensure_data,
         iterations=iterations,
